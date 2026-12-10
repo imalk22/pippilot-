@@ -1,0 +1,11 @@
+# local tool settings
+.claude/
+# python
+__pycache__/
+*.pyc
+# bridge settings are created on first run (may hold personal limits)
+bridge/config.json
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
