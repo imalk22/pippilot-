@@ -727,3 +727,8 @@ body { line-height: 1.55; }
   .lesson p { font-size: 16px; line-height: 1.75; }
   .grid { gap: 16px; }
 }
+/* screenshot mode (?shot) */
+body.shot .toasts, body.shot .subbar { display: none !important; }
+body.shot .view { animation: none; }
+body.shot .stagger > * { animation: none !important; opacity: 1 !important; transform: none !important; }
+body.shot .modal-bg, body.shot .modal { animation: none !important; }

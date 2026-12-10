@@ -150,14 +150,18 @@ const MT5 = {
 };
 
 // ---------- MT5 price feed for forex markets ----------
+// candle size asked from MT5: M15 normally, M1/M5 when Scalping mode is on
+const mt5Tf = () => { const sc = Store.data.forex.scalp; return sc?.on ? sc.tf : 'M15'; };
+const tfMinutes = tf => ({ M1: 1, M5: 5 })[tf] || 15;
 Market.prototype.goLiveMT5 = async function () {
   if (this.meta.crypto) return false;
-  const r = await MT5.call(`/rates?symbol=${this.meta.sym}&count=1000`);
+  this.tf = mt5Tf();
+  const r = await MT5.call(`/rates?symbol=${this.meta.sym}&count=1000&tf=${this.tf}`);
   if (!r.candles?.length) return false;
   clearInterval(this.poll);
   this.candles = r.candles.map(c => ({ ...c }));
   this.last.forming = true;
-  this.open24 = this.candles[Math.max(0, this.candles.length - 96)].o;
+  this.open24 = this.candles[Math.max(0, this.candles.length - Math.round(1440 / tfMinutes(this.tf)))].o;
   this.live = true; this.liveSrc = 'mt5'; this.brokerSym = r.symbol;
   this.emit('candle');
   this.poll = setInterval(() => this.pollMT5(), 2000);
@@ -165,7 +169,7 @@ Market.prototype.goLiveMT5 = async function () {
 };
 Market.prototype.pollMT5 = async function () {
   try {
-    const r = await MT5.call(`/rates?symbol=${this.meta.sym}&count=2`);
+    const r = await MT5.call(`/rates?symbol=${this.meta.sym}&count=2&tf=${this.tf || 'M15'}`);
     let closed = false;
     for (const c of r.candles) {
       const i = this.candles.findIndex(x => x.t === c.t);

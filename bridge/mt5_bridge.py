@@ -96,9 +96,10 @@ class Real:
         self.cache[name] = found
         return found
 
-    def rates(self, name, count):
+    def rates(self, name, count, tf="M15"):
         sym = self.resolve(name)
-        rows = self.mt5.copy_rates_from_pos(sym, self.mt5.TIMEFRAME_M15, 0, count)
+        tfc = {"M1": self.mt5.TIMEFRAME_M1, "M5": self.mt5.TIMEFRAME_M5, "M15": self.mt5.TIMEFRAME_M15}.get(tf, self.mt5.TIMEFRAME_M15)
+        rows = self.mt5.copy_rates_from_pos(sym, tfc, 0, count)
         if rows is None:
             raise RuntimeError(f"No price history for {sym}: {self.mt5.last_error()}")
         tick = self.mt5.symbol_info_tick(sym)
@@ -172,22 +173,27 @@ class Mock:
 
     def __init__(self):
         self.balance, self.pos, self.next_ticket, self.closed_today = 10000.0, {}, 1000, 0.0
-        self.series = {}
-        now = int(time.time() // 900 * 900)
-        for s, b in self.BASE.items():
-            rnd, p, rows = random.Random(s), b, []
-            for k in range(1000, 0, -1):
-                o = p; p *= 1 + rnd.gauss(0, 0.0012)
-                rows.append({"t": (now - k * 900) * 1000, "o": o, "h": max(o, p) * (1 + abs(rnd.gauss(0, .0004))), "l": min(o, p) * (1 - abs(rnd.gauss(0, .0004))), "c": p, "v": rnd.randint(200, 900)})
-            self.series[s] = rows
+        self.series = {}               # (symbol, seconds) -> candles
+        self.px = dict(self.BASE)      # one live price per symbol, shared by every timeframe
+        for s in self.BASE: self._gen(s, 900)
+
+    def _gen(self, s, sec):
+        now, rnd, p, rows = int(time.time() // sec * sec), random.Random(s + str(sec)), self.px[s], []
+        vol = 0.0012 * (sec / 900) ** .5
+        for k in range(1, 1001):       # walk backwards from the live price
+            c = p; p /= 1 + rnd.gauss(0, vol)
+            rows.append({"t": (now - k * sec) * 1000, "o": p, "h": max(p, c) * (1 + abs(rnd.gauss(0, vol / 3))), "l": min(p, c) * (1 - abs(rnd.gauss(0, vol / 3))), "c": c, "v": rnd.randint(200, 900)})
+        rows.reverse(); self.series[(s, sec)] = rows
 
     def _step(self, s):
-        rows, now = self.series[s], int(time.time() // 900 * 900) * 1000
-        last = rows[-1]
-        if last["t"] < now:
-            rows.append({"t": now, "o": last["c"], "h": last["c"], "l": last["c"], "c": last["c"], "v": 0}); last = rows[-1]
-        p = last["c"] * (1 + random.gauss(0, 0.00015))
-        last.update(c=p, h=max(last["h"], p), l=min(last["l"], p), v=last["v"] + random.randint(1, 9))
+        p = self.px[s] = self.px[s] * (1 + random.gauss(0, 0.00015))
+        for (sym, sec), rows in self.series.items():
+            if sym != s: continue
+            now, last = int(time.time() // sec * sec) * 1000, rows[-1]
+            if last["t"] < now:
+                rows.append({"t": now, "o": last["c"], "h": last["c"], "l": last["c"], "c": last["c"], "v": 0}); last = rows[-1]
+                if len(rows) > 3000: rows.pop(0)
+            last.update(c=p, h=max(last["h"], p), l=min(last["l"], p), v=last["v"] + random.randint(1, 9))
         return p
 
     def _pip(self, s): return 0.01 if "JPY" in s else 0.1 if s == "XAUUSD" else 0.0001
@@ -202,9 +208,11 @@ class Mock:
         if name not in self.BASE: raise RuntimeError(f"Symbol {name} not found at this broker")
         return name
 
-    def rates(self, name, count):
-        s = self.resolve(name); p = self._step(s); self._check_stops()
-        return s, self.series[s][-count:], {"bid": p, "ask": p + self._spread(s)}
+    def rates(self, name, count, tf="M15"):
+        s = self.resolve(name); sec = {"M1": 60, "M5": 300}.get(tf, 900)
+        if (s, sec) not in self.series: self._gen(s, sec)
+        p = self._step(s); self._check_stops()
+        return s, self.series[(s, sec)][-count:], {"bid": p, "ask": p + self._spread(s)}
 
     def _val(self, s, price):  # USD value of one pip move for 1 lot
         return 1000 / price if s == "USDJPY" else 10.0
@@ -216,19 +224,19 @@ class Mock:
                    "filling": 1, "bid": p, "ask": p + self._spread(s)}
 
     def _pnl(self, p):
-        s, last = p["symbol"], self.series[p["symbol"]][-1]["c"]
+        s, last = p["symbol"], self.px[p["symbol"]]
         exitp = last if p["side"] == "buy" else last + self._spread(s)
         pips = (exitp - p["price_open"]) * (1 if p["side"] == "buy" else -1) / self._pip(s)
         return pips * self._val(s, last) * p["volume"]
 
     def _check_stops(self):
         for t, p in list(self.pos.items()):
-            c = self.series[p["symbol"]][-1]["c"]
+            c = self.px[p["symbol"]]
             hit = (c <= p["sl"] or c >= p["tp"]) if p["side"] == "buy" else (c >= p["sl"] or c <= p["tp"])
             if hit: self.close(t)
 
     def positions(self):
-        return [{**p, "price": self.series[p["symbol"]][-1]["c"], "profit": round(self._pnl(p), 2)} for p in self.pos.values()]
+        return [{**p, "price": self.px[p["symbol"]], "profit": round(self._pnl(p), 2)} for p in self.pos.values()]
 
     def today_closed_pnl(self): return self.closed_today
 
@@ -242,7 +250,7 @@ class Mock:
         p = self.pos.pop(int(ticket), None)
         if not p: raise RuntimeError("Position not found (already closed?)")
         pnl = self._pnl(p); self.balance += pnl; self.closed_today += pnl
-        return {"ticket": ticket, "price": self.series[p["symbol"]][-1]["c"]}
+        return {"ticket": ticket, "price": self.px[p["symbol"]]}
 
 
 BROKER = Mock() if MOCK else Real()
@@ -352,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._run(st)
         if u.path == "/rates":
             def rt():
-                sym, rows, tick = BROKER.rates(q.get("symbol", ["EURUSD"])[0], max(2, min(2000, int(q.get("count", ["500"])[0]))))
+                sym, rows, tick = BROKER.rates(q.get("symbol", ["EURUSD"])[0], max(2, min(2000, int(q.get("count", ["500"])[0]))), q.get("tf", ["M15"])[0])
                 return {"symbol": sym, "candles": rows, "tick": tick}
             return self._run(rt)
         if u.path == "/positions": return self._run(lambda: {"positions": BROKER.positions()})
@@ -383,6 +391,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    port = int(os.environ.get("PIPPILOT_PORT", CFG["port"]))
+    CFG["port"] = port
+    # never share the port: on Windows "reuse address" would let a second copy take over silently
+    ThreadingHTTPServer.allow_reuse_address = False
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        print(f" Port {port} is already in use - is another PipPilot bridge window already open?")
+        print(" Close the other bridge window first, then start this one again.")
+        sys.exit(1)
     acc = BROKER.account()
     print("=" * 62)
     print(" PipPilot MT5 bridge" + ("  [MOCK MODE - fake prices, fake account]" if MOCK else ""))
@@ -397,7 +415,6 @@ def main():
     print("   -> paste the address and token into PipPilot > Auto Bot > MetaTrader 5")
     print(" Close this window (or Ctrl+C) to disconnect.")
     print("=" * 62, flush=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", CFG["port"]), Handler)
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally:
