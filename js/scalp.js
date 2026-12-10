@@ -8,8 +8,42 @@
      far more often — and loses more often too. Demo first.
    ============================================================ */
 const Scalp = {
-  get cfg() { return (Store.data.forex.scalp ??= { on: false, tf: 'M1', gold: true, rr: 1.2, max: 3 }); },
-  lastBar: {},
+  get cfg() {
+    const c = (Store.data.forex.scalp ??= { on: false, tf: 'M1', gold: true, rr: 1.2, max: 3 });
+    c.exits ??= { on: true, take: 0.5, lock: true, maxMin: 20 }; // quick exits for every bot trade on MT5
+    return c;
+  },
+  lastBar: {}, peak: {}, closing: new Set(),
+
+  /** Quick exits — runs every 3 s on the live MT5 positions.
+   *  Takes a small profit early, protects a profit that is fading, and never holds too long. */
+  async checkExits() {
+    const ex = this.cfg.exits;
+    if (!ex.on || !MT5.connected || MT5.cfg.mode === 'off') return;
+    for (const p of MT5.positions) {
+      const t = p.ticket, risk = Math.abs(p.price_open - p.sl);
+      if (this.closing.has(t) || !risk) continue;
+      const R = ((p.price - p.price_open) * (p.side === 'buy' ? 1 : -1)) / risk;
+      const peak = (this.peak[t] = Math.max(this.peak[t] ?? R, R));
+      const mins = (Date.now() - p.time) / 60000;
+      let why = null;
+      if (R >= ex.take && p.profit > 0) why = `Quick profit +${R.toFixed(2)}R`;
+      else if (ex.lock && peak >= ex.take * 0.6 && R <= 0.1 && p.profit > 0) why = 'Profit was fading — locked it in';
+      else if (mins >= ex.maxMin) why = `Time limit (${ex.maxMin} min)`;
+      if (!why) continue;
+      this.closing.add(t);
+      try {
+        await MT5.call('/close', { ticket: t });
+        toast(`${p.symbol} closed on MT5 · ${why} · ${p.profit >= 0 ? '+' : ''}$${p.profit.toFixed(2)}`, p.profit >= 0 ? 'check' : 'warn', p.profit >= 0 ? 'green' : 'orange');
+        // close the matching practice trade too (no "close on MT5?" question — already done)
+        const id = Object.keys(MT5.cfg.map).find(k => MT5.cfg.map[k] === t);
+        if (id) { delete MT5.cfg.map[id]; Bot.closeById('forex', id); }
+        Bot.log('forex', { kind: 'close', sym: p.symbol, side: p.side, pnl: p.profit, text: `MT5 #${t} closed: ${why} · ${p.profit >= 0 ? '+' : ''}$${p.profit.toFixed(2)}` });
+        Store.save();
+      } catch (e) { toast('MT5 close failed: ' + e.message, 'warn', 'red'); }
+      finally { setTimeout(() => this.closing.delete(t), 15000); delete this.peak[t]; }
+    }
+  },
 
   ema(a, n) { const k = 2 / (n + 1), o = []; let e = a[0]; for (let i = 0; i < a.length; i++) { e = i ? a[i] * k + e * (1 - k) : a[0]; o.push(e); } return o; },
   rsi(a, n = 7) {
@@ -84,7 +118,16 @@ const Scalp = {
         <div class="field"><label>Markets</label>${seg('sc-gold', [[1, 'Gold only'], [0, 'All']], c.gold ? 1 : 0)}</div>
         <div class="field"><label>Target</label>${seg('sc-rr', [[1, '1R'], [1.2, '1.2R'], [1.5, '1.5R']], c.rr)}</div>
       </div>
-      <div class="tiny mt12">Stop = 1.5 × the recent candle range · up to ${c.max} trades open · 1 new trade per candle. The MT5 bridge still enforces its limits (lot size, risk %, open trades, daily loss stop).</div></div>`;
+      <div class="tiny mt12">Stop = 1.5 × the recent candle range · up to ${c.max} trades open · 1 new trade per candle. The MT5 bridge still enforces its limits (lot size, risk %, open trades, daily loss stop).</div>
+      <div class="card-h mt24" style="margin-bottom:6px"><h3 style="font-size:16px">Quick exits</h3><span class="right tag ${c.exits.on ? 'green' : ''}">${c.exits.on ? 'ON' : 'OFF'}</span></div>
+      <p class="muted" style="font-size:13.5px">PipPilot closes <b>every bot trade on MT5</b> by itself: takes a small profit early, locks in a profit that starts to fade, and never holds a trade too long. The stop loss stays in MT5 as protection.</p>
+      <div class="grid g4 mt16">
+        <div class="field"><label>Quick exits</label>${seg('ex-on', [[1, 'On'], [0, 'Off']], c.exits.on ? 1 : 0)}</div>
+        <div class="field"><label>Take profit at</label>${seg('ex-take', [[0.3, '0.3R'], [0.5, '0.5R'], [0.8, '0.8R']], c.exits.take)}</div>
+        <div class="field"><label>Lock fading profit</label>${seg('ex-lock', [[1, 'On'], [0, 'Off']], c.exits.lock ? 1 : 0)}</div>
+        <div class="field"><label>Max time open</label>${seg('ex-max', [[10, '10 min'], [20, '20 min'], [30, '30 min']], c.exits.maxMin)}</div>
+      </div>
+      <div class="tiny mt12">R = your risk on the trade. 0.5R means: close when the profit is half of what the stop would lose. Smaller wins, more often — but every win must still cover the losses, so check results after a week.</div></div>`;
   },
   wire(el) {
     const on = (id, fn) => $$(`#${id} button`, el).forEach(b => (b.onclick = () => { fn(b.dataset.v); this.apply(); }));
@@ -92,11 +135,19 @@ const Scalp = {
     on('sc-tf', v => { this.cfg.tf = v; });
     on('sc-gold', v => { this.cfg.gold = v === '1'; });
     on('sc-rr', v => { this.cfg.rr = +v; });
+    const ex = (id, fn) => $$(`#${id} button`, el).forEach(b => (b.onclick = () => { fn(b.dataset.v); Store.save(); App.route(); }));
+    ex('ex-on', v => { this.cfg.exits.on = v === '1'; });
+    ex('ex-take', v => { this.cfg.exits.take = +v; });
+    ex('ex-lock', v => { this.cfg.exits.lock = v === '1'; });
+    ex('ex-max', v => { this.cfg.exits.maxMin = +v; });
   },
 };
 
 (() => {
   // while scalping is on, the bot uses the fast rule instead of the slow full check
+  // quick exits run right after every MT5 refresh (every 3 s)
+  const refresh = MT5.refresh.bind(MT5);
+  MT5.refresh = async () => { await refresh(); try { await Scalp.checkExits(); } catch (e) { console.error(e); } };
   const scan = Bot.scan.bind(Bot);
   Bot.scan = (mode, mk) => (mode === 'forex' && Scalp.cfg.on ? Scalp.scan(mk) : scan(mode, mk));
   const base = Views.bot;
