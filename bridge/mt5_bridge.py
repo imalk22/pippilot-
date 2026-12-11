@@ -133,7 +133,7 @@ class Real:
             raise RuntimeError(f"No price history for {sym}: {self.mt5.last_error()}")
         tick = self.mt5.symbol_info_tick(sym)
         return sym, [{"t": int(r["time"]) * 1000, "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]),
-                      "c": float(r["close"]), "v": int(r["tick_volume"])} for r in rows], \
+                      "c": float(r["close"]), "v": int(r["tick_volume"]), "s": int(r["spread"])} for r in rows], \
             {"bid": tick.bid, "ask": tick.ask} if tick else None
 
     def symbol(self, name):
