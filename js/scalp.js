@@ -54,7 +54,7 @@ const Scalp = {
       if (this.closing.has(t) || !risk) continue;
       const R = ((p.price - p.price_open) * (p.side === 'buy' ? 1 : -1)) / risk;
       const peak = (this.peak[t] = Math.max(this.peak[t] ?? R, R));
-      const mins = (Date.now() - p.time) / 60000;
+      const mins = p.age_min ?? (Date.now() - p.time) / 60000; // age from the bridge (MT5 times are server time)
       let why = null;
       if (R >= ex.take && p.profit > 0) why = `Quick profit +${R.toFixed(2)}R`;
       // lock only a real profit: it must have reached +0.6R, and we exit while still ≥ +0.2R
@@ -70,7 +70,7 @@ const Scalp = {
         const id = Object.keys(MT5.cfg.map).find(k => MT5.cfg.map[k] === t);
         if (id) { delete MT5.cfg.map[id]; Bot.closeById('forex', id); }
         Bot.log('forex', { kind: 'close', sym: p.symbol, side: p.side, pnl: p.profit, text: `MT5 #${t} closed: ${why} · ${p.profit >= 0 ? '+' : ''}$${p.profit.toFixed(2)}` });
-        Store.save();
+        Store.save(); MT5.histT = 0; // reload MT5 history on the next refresh
       } catch (e) { toast('MT5 close failed: ' + e.message, 'warn', 'red'); }
       finally { setTimeout(() => this.closing.delete(t), 15000); delete this.peak[t]; }
     }

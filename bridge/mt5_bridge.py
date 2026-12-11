@@ -149,10 +149,37 @@ class Real:
         for p in self.mt5.positions_get() or []:
             if p.magic != CFG["magic"]:
                 continue
+            tick = self.mt5.symbol_info_tick(p.symbol)  # tick time is server time too, so the difference is the real age
+            age = max(0.0, ((tick.time if tick else time.time()) - p.time) / 60)
             out.append({"ticket": p.ticket, "symbol": p.symbol, "side": "buy" if p.type == 0 else "sell", "volume": p.volume,
                         "price_open": p.price_open, "sl": p.sl, "tp": p.tp, "price": p.price_current,
-                        "profit": p.profit, "comment": p.comment, "time": p.time * 1000})
+                        "profit": p.profit, "comment": p.comment, "time": p.time * 1000, "age_min": round(age, 2)})
         return out
+
+    def history(self, days):
+        """Closed PipPilot trades from MT5's own deal history (the source of truth)."""
+        mt5 = self.mt5
+        now = datetime.now(timezone.utc)
+        start = datetime.fromtimestamp(now.timestamp() - days * 86400, timezone.utc)
+        # look a bit further ahead too: MT5 deal times are in broker time, which can be ahead of UTC
+        deals = mt5.history_deals_get(start, datetime.fromtimestamp(now.timestamp() + 86400, timezone.utc)) or []
+        ours = {d.position_id for d in deals if d.magic == CFG["magic"] and d.entry == mt5.DEAL_ENTRY_IN}
+        why = {mt5.DEAL_REASON_SL: "Stop loss", mt5.DEAL_REASON_TP: "Take profit", mt5.DEAL_REASON_EXPERT: "PipPilot",
+               mt5.DEAL_REASON_CLIENT: "You (PC)", mt5.DEAL_REASON_MOBILE: "You (phone)", mt5.DEAL_REASON_WEB: "You (web)",
+               getattr(mt5, "DEAL_REASON_SO", -9): "Stop out"}
+        trades = {}
+        for d in deals:
+            if d.position_id not in ours:
+                continue
+            t = trades.setdefault(d.position_id, {"ticket": d.position_id, "symbol": d.symbol, "side": None, "volume": 0, "open_time": None,
+                                                  "open_price": None, "close_time": None, "close_price": None, "profit": 0.0, "reason": ""})
+            t["profit"] += d.profit + d.commission + d.swap
+            if d.entry == mt5.DEAL_ENTRY_IN:
+                t.update(side="buy" if d.type == mt5.DEAL_TYPE_BUY else "sell", volume=d.volume, open_time=d.time * 1000, open_price=d.price)
+            else:
+                t.update(close_time=d.time * 1000, close_price=d.price, reason=why.get(d.reason, "Other"))
+        out = [dict(t, profit=round(t["profit"], 2)) for t in trades.values() if t["close_time"]]
+        return sorted(out, key=lambda t: t["close_time"], reverse=True)
 
     def today_closed_pnl(self):
         now = datetime.now(timezone.utc)
@@ -202,6 +229,7 @@ class Mock:
 
     def __init__(self):
         self.balance, self.pos, self.next_ticket, self.closed_today = 10000.0, {}, 1000, 0.0
+        self.closed = []
         self.series = {}               # (symbol, seconds) -> candles
         self.px = dict(self.BASE)      # one live price per symbol, shared by every timeframe
         for s in self.BASE: self._gen(s, 900)
@@ -262,10 +290,10 @@ class Mock:
         for t, p in list(self.pos.items()):
             c = self.px[p["symbol"]]
             hit = (c <= p["sl"] or c >= p["tp"]) if p["side"] == "buy" else (c >= p["sl"] or c <= p["tp"])
-            if hit: self.close(t)
+            if hit: self.close(t, reason="Stop loss" if ((c <= p["sl"]) if p["side"] == "buy" else (c >= p["sl"])) else "Take profit")
 
     def positions(self):
-        return [{**p, "price": self.px[p["symbol"]], "profit": round(self._pnl(p), 2)} for p in self.pos.values()]
+        return [{**p, "price": self.px[p["symbol"]], "profit": round(self._pnl(p), 2), "age_min": round((time.time() * 1000 - p["time"]) / 60000, 2)} for p in self.pos.values()]
 
     def today_closed_pnl(self): return self.closed_today
 
@@ -275,11 +303,18 @@ class Mock:
         self.pos[t] = {"ticket": t, "symbol": sym, "side": side, "volume": volume, "price_open": price, "sl": sl, "tp": tp, "comment": comment, "time": int(time.time() * 1000)}
         return {"ticket": t, "price": price, "volume": volume}
 
-    def close(self, ticket):
+    def close(self, ticket, reason="PipPilot"):
         p = self.pos.pop(int(ticket), None)
         if not p: raise RuntimeError("Position not found (already closed?)")
         pnl = self._pnl(p); self.balance += pnl; self.closed_today += pnl
+        self.closed.insert(0, {"ticket": p["ticket"], "symbol": p["symbol"], "side": p["side"], "volume": p["volume"], "open_time": p["time"],
+                               "open_price": p["price_open"], "close_time": int(time.time() * 1000), "close_price": self.px[p["symbol"]],
+                               "profit": round(pnl, 2), "reason": reason})
         return {"ticket": ticket, "price": self.px[p["symbol"]]}
+
+    def history(self, days):
+        cut = (time.time() - days * 86400) * 1000
+        return [t for t in self.closed if t["close_time"] >= cut]
 
 
 BROKER = Mock() if MOCK else Real()
@@ -393,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"symbol": sym, "candles": rows, "tick": tick}
             return self._run(rt)
         if u.path == "/positions": return self._run(lambda: {"positions": BROKER.positions()})
+        if u.path == "/history":
+            return self._run(lambda: {"trades": BROKER.history(max(1, min(90, int(q.get("days", ["7"])[0]))))})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
