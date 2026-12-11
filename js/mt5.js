@@ -109,10 +109,10 @@ const MT5 = {
     if (!this.connected) {
       el.innerHTML = `<div class="card-h"><div class="ico">${ICONS('link')}</div><h3>Connect MetaTrader 5</h3><span class="right"><span class="tag">Not connected</span></span></div>
         <p class="muted" style="font-size:14px">Send the bot's trades to your MT5 account. <b>Start with a demo account.</b> Your MT5 password stays inside MT5 — PipPilot only talks to a small helper program on this PC.</p>
-        <ol class="mt5-steps"><li>Open <b>MetaTrader 5</b>, log in (demo first) and switch on <b>Algo Trading</b>.</li><li>Double-click <code>bridge/start_bridge.bat</code> in the PipPilot folder.</li><li>Copy the <b>token</b> from the bridge window and paste it below.</li></ol>
-        <div class="form-grid mt12"><label>Bridge address<input class="input" id="m-url" value="${c.url}"></label><label>Token<input class="input" id="m-tok" type="password" value="${c.token}" placeholder="from the bridge window"></label></div>
+        <ol class="mt5-steps"><li>Open <b>MetaTrader 5</b>, log in (demo first) and switch on <b>Algo Trading</b>.</li><li>Double-click <code>bridge/start_bridge.bat</code> in the PipPilot folder.</li><li>The bridge copies its <b>token</b> for you — click the Token box below and press <b>Ctrl+V</b>.</li></ol>
+        <div class="form-grid mt12"><label>Bridge address<input class="input" id="m-url" value="${c.url}"></label><label>Token<input class="input" id="m-tok" value="${c.token}" placeholder="press Ctrl+V — the bridge copies it for you" spellcheck="false" autocomplete="off"></label></div>
         <div class="row mt12"><button class="btn primary" id="m-con">${ICONS('link')} Connect</button><span class="tiny">No MT5 yet? Run <code>start_bridge_mock.bat</code> to try it with a fake account.</span></div>`;
-      $('#m-con').onclick = async () => { c.url = $('#m-url').value.trim(); c.token = $('#m-tok').value.trim(); Store.save(); $('#m-con').textContent = 'Connecting…'; await this.connect(); };
+      $('#m-con').onclick = async () => { c.url = $('#m-url').value.trim().replace(/:5173\b/, ':47765') || 'http://127.0.0.1:47765'; $('#m-url').value = c.url; c.token = $('#m-tok').value.trim(); Store.save(); $('#m-con').textContent = 'Connecting…'; await this.connect(); };
       return;
     }
     const a = s.account, L = s.limits, real = !a.is_demo;

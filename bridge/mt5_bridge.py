@@ -49,7 +49,36 @@ def load_config():
 
 CFG = load_config()
 MOCK = "--mock" in sys.argv
-TOKEN = os.environ.get("PIPPILOT_TOKEN") or secrets.token_urlsafe(18)
+TOKEN_PATH = os.path.join(HERE, "token.txt")
+
+
+def load_token():
+    """One token that survives restarts (kept in bridge/token.txt), made only of easy-to-read
+    characters (no l/I/1, o/O/0), so you paste it into PipPilot once."""
+    if os.environ.get("PIPPILOT_TOKEN"):
+        return os.environ["PIPPILOT_TOKEN"]
+    if os.path.exists(TOKEN_PATH):
+        with open(TOKEN_PATH, encoding="utf-8") as f:
+            t = f.read().strip()
+        if len(t) >= 16:
+            return t
+    abc = "abcdefghjkmnpqrstuvwxyz23456789"
+    t = "".join(secrets.choice(abc) for _ in range(24))
+    with open(TOKEN_PATH, "w", encoding="utf-8") as f:
+        f.write(t)
+    return t
+
+
+def copy_to_clipboard(text):
+    try:
+        import subprocess
+        subprocess.run("clip", input=text.encode("utf-8"), check=True, shell=True)
+        return True
+    except Exception:
+        return False
+
+
+TOKEN = load_token()
 STATE = {"halted": False, "halt_reason": ""}
 LOCK = threading.Lock()
 
@@ -412,7 +441,11 @@ def main():
     print(f" Limits  : max {CFG['max_lots']} lots | {CFG['max_risk_pct']}% risk | {CFG['max_positions']} trades | {CFG['max_daily_loss_pct']}% daily loss")
     print(f" Address : http://127.0.0.1:{CFG['port']}")
     print(f" Token   : {TOKEN}")
-    print("   -> paste the address and token into PipPilot > Auto Bot > MetaTrader 5")
+    if copy_to_clipboard(TOKEN):
+        print("   -> the token is COPIED. In PipPilot > Auto Bot > MetaTrader 5, click the Token box and press Ctrl+V")
+    else:
+        print("   -> paste the address and token into PipPilot > Auto Bot > MetaTrader 5")
+    print("   (the token stays the same every time you start the bridge)")
     print(" Close this window (or Ctrl+C) to disconnect.")
     print("=" * 62, flush=True)
     try: srv.serve_forever()

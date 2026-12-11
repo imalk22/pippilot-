@@ -9,3 +9,4 @@ bridge/config.json
 .DS_Store
 Thumbs.db
 .vscode/
+bridge/token.txt
