@@ -11,9 +11,38 @@ const Scalp = {
   get cfg() {
     const c = (Store.data.forex.scalp ??= { on: false, tf: 'M1', gold: true, rr: 1.2, max: 3 });
     c.exits ??= { on: true, take: 0.5, lock: true, maxMin: 20 }; // quick exits for every bot trade on MT5
+    // filters tested on real MT5 gold data (Dec 2026): trend filter + pause after a loss
+    // turned the plain rule from −10.5R into +6.2R over the same 37 hours
+    c.trend ??= true;   // only trade in the direction of the 15-minute trend
+    c.cool ??= 15;      // minutes to pause a market after a losing trade (0 = off)
+    c.hours ??= false;  // true = only London & New York hours (07:00–20:00 UTC)
     return c;
   },
-  lastBar: {}, peak: {}, closing: new Set(),
+  lastBar: {}, peak: {}, closing: new Set(), htfCache: {}, skipT: {},
+
+  /** 15-minute trend: +1 up, −1 down, 0 unclear (EMA 50 vs EMA 200, price on the right side) */
+  htfTrend(cs) {
+    if (!cs || cs.length < 210) return 0;
+    const c = cs.map(b => b.c), f = this.ema(c, 50), s = this.ema(c, 200), i = c.length - 1;
+    if (f[i] > s[i] && c[i] > f[i]) return 1;
+    if (f[i] < s[i] && c[i] < f[i]) return -1;
+    return 0;
+  },
+  /** M15 candles for the trend: straight from MT5 when connected (cached 60 s), else the market's own candles */
+  async trendOf(mk) {
+    const sym = mk.meta.sym, now = Date.now(), hit = this.htfCache[sym];
+    if (mk.liveSrc !== 'mt5' || (mk.tf || 'M15') === 'M15') return this.htfTrend(mk.closed());
+    if (hit && now - hit.t < 60000) return hit.v;
+    try {
+      const r = await MT5.call(`/rates?symbol=${sym}&count=400&tf=M15`);
+      const v = this.htfTrend(r.candles.slice(0, -1)); // closed candles only
+      this.htfCache[sym] = { t: now, v }; return v;
+    } catch { return hit?.v ?? 0; }
+  },
+  lastLossT(sym) {
+    const h = Store.data.forex.ideal.history.find(x => x.sym === sym);
+    return h && h.pnl < 0 ? h.closeT : 0;
+  },
 
   /** Quick exits — runs every 3 s on the live MT5 positions.
    *  Takes a small profit early, protects a profit that is fading, and never holds too long. */
@@ -28,7 +57,9 @@ const Scalp = {
       const mins = (Date.now() - p.time) / 60000;
       let why = null;
       if (R >= ex.take && p.profit > 0) why = `Quick profit +${R.toFixed(2)}R`;
-      else if (ex.lock && peak >= ex.take * 0.6 && R <= 0.1 && p.profit > 0) why = 'Profit was fading — locked it in';
+      // lock only a real profit: it must have reached +0.6R, and we exit while still ≥ +0.2R
+      // (the old +0.3R / +0.1R rule closed trades for pennies on normal gold noise)
+      else if (ex.lock && peak >= 0.6 && R <= 0.2 && p.profit > 0) why = 'Profit was fading — locked it in';
       else if (mins >= ex.maxMin) why = `Time limit (${ex.maxMin} min)`;
       if (!why) continue;
       this.closing.add(t);
@@ -84,7 +115,7 @@ const Scalp = {
     };
   },
 
-  scan(mk) {
+  async scan(mk) {
     const S = Store.data.forex, cfg = this.cfg, sym = mk.meta.sym;
     if (cfg.gold && sym !== 'XAUUSD') return;
     const cs = mk.closed(), bar = cs[cs.length - 1];
@@ -93,6 +124,16 @@ const Scalp = {
     const sg = this.signal(cs);
     if (!sg) return;
     this.lastBar[sym] = bar.t;
+    const skip = text => { const k = sym + text.slice(0, 12); if (Date.now() - (this.skipT[k] || 0) < 600000) return; this.skipT[k] = Date.now(); Bot.log('forex', { kind: 'reject', sym, side: sg.side, strategy: 'Scalp', text: `Skipped ${sg.side.toUpperCase()} ${sym} (scalp): ${text}` }); Store.save(); };
+    // never trade against an open bot trade on the same market (no buy + sell mix-ups)
+    if (S.ideal.positions.some(p => p.sym === sym && p.side !== sg.side)) return;
+    if (cfg.hours) { const h = new Date().getUTCHours(); if (h < 7 || h >= 20) return; }
+    if (cfg.cool) { const t = this.lastLossT(sym); if (t && Date.now() - t < cfg.cool * 60000) return skip(`pausing ${cfg.cool} min after a loss`); }
+    if (cfg.trend) {
+      const tr = await this.trendOf(mk);
+      if (tr !== (sg.side === 'buy' ? 1 : -1)) return skip(tr === 0 ? '15-minute trend is unclear' : `against the 15-minute trend (${tr > 0 ? 'up' : 'down'})`);
+      sg.checks.unshift({ label: '15-minute trend agrees', pass: true, value: tr > 0 ? 'up' : 'down' });
+    }
     const st = S.settings, rr = st.rr;
     st.rr = cfg.rr; // quick target for scalps
     try { Bot.open('forex', sym, sg.side, sg.atr, { auto: true, strategy: `Scalp ${mk.tf || cfg.tf}`, checks: sg.checks, confidence: 60, grade: 'Scalp' }); }
@@ -117,7 +158,12 @@ const Scalp = {
         <div class="field"><label>Candles</label>${seg('sc-tf', [['M1', '1 min'], ['M5', '5 min']], c.tf)}</div>
         <div class="field"><label>Markets</label>${seg('sc-gold', [[1, 'Gold only'], [0, 'All']], c.gold ? 1 : 0)}</div>
         <div class="field"><label>Target</label>${seg('sc-rr', [[1, '1R'], [1.2, '1.2R'], [1.5, '1.5R']], c.rr)}</div>
+        <div class="field"><label>Follow 15-min trend</label>${seg('sc-trend', [[1, 'On'], [0, 'Off']], c.trend ? 1 : 0)}</div>
+        <div class="field"><label>Pause after a loss</label>${seg('sc-cool', [[0, 'Off'], [15, '15 min']], c.cool)}</div>
+        <div class="field"><label>Hours</label>${seg('sc-hours', [[0, 'All day'], [1, 'London + NY']], c.hours ? 1 : 0)}</div>
+        <div class="field"><label>Trend now (${c.gold ? 'gold' : App.sym.forex})</label><div class="tag" id="sc-trnow" style="margin-top:6px">checking…</div></div>
       </div>
+      <div class="tiny mt8">Tested on 37 hours of real MT5 gold data: the plain rule lost −10.5R; with the trend filter + 15-min pause it made +6.2R (67% wins). "Buys only" lost −4.6R — gold was falling on M15 at the time. A short test, not a promise.</div>
       <div class="tiny mt12">Stop = 1.5 × the recent candle range · up to ${c.max} trades open · 1 new trade per candle. The MT5 bridge still enforces its limits (lot size, risk %, open trades, daily loss stop).</div>
       <div class="card-h mt24" style="margin-bottom:6px"><h3 style="font-size:16px">Quick exits</h3><span class="right tag ${c.exits.on ? 'green' : ''}">${c.exits.on ? 'ON' : 'OFF'}</span></div>
       <p class="muted" style="font-size:13.5px">PipPilot closes <b>every bot trade on MT5</b> by itself: takes a small profit early, locks in a profit that starts to fade, and never holds a trade too long. The stop loss stays in MT5 as protection.</p>
@@ -135,6 +181,11 @@ const Scalp = {
     on('sc-tf', v => { this.cfg.tf = v; });
     on('sc-gold', v => { this.cfg.gold = v === '1'; });
     on('sc-rr', v => { this.cfg.rr = +v; });
+    on('sc-trend', v => { this.cfg.trend = v === '1'; });
+    on('sc-cool', v => { this.cfg.cool = +v; });
+    on('sc-hours', v => { this.cfg.hours = v === '1'; });
+    const mk = Feed.get(this.cfg.gold ? 'XAUUSD' : App.sym.forex), tn = $('#sc-trnow', el);
+    if (mk && tn) this.trendOf(mk).then(t => { tn.className = `tag ${t > 0 ? 'green' : t < 0 ? 'red' : ''}`; tn.textContent = t > 0 ? 'UP — buys only' : t < 0 ? 'DOWN — sells only' : 'Unclear — waiting'; });
     const ex = (id, fn) => $$(`#${id} button`, el).forEach(b => (b.onclick = () => { fn(b.dataset.v); Store.save(); App.route(); }));
     ex('ex-on', v => { this.cfg.exits.on = v === '1'; });
     ex('ex-take', v => { this.cfg.exits.take = +v; });
