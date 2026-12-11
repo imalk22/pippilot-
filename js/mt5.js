@@ -197,7 +197,7 @@ const MT5 = {
 
 // ---------- MT5 price feed for forex markets ----------
 // candle size asked from MT5: M15 normally, M1/M5 when Scalping mode is on
-const mt5Tf = () => { const sc = Store.data.forex.scalp; return sc?.on ? sc.tf : 'M15'; };
+let mt5Tf = () => { const sc = Store.data.forex.scalp; return sc?.on ? sc.tf : 'M15'; };
 const tfMinutes = tf => ({ M1: 1, M5: 5 })[tf] || 15;
 Market.prototype.goLiveMT5 = async function () {
   if (this.meta.crypto) return false;

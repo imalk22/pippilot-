@@ -127,7 +127,7 @@ class Real:
 
     def rates(self, name, count, tf="M15"):
         sym = self.resolve(name)
-        tfc = {"M1": self.mt5.TIMEFRAME_M1, "M5": self.mt5.TIMEFRAME_M5, "M15": self.mt5.TIMEFRAME_M15}.get(tf, self.mt5.TIMEFRAME_M15)
+        tfc = {"M1": self.mt5.TIMEFRAME_M1, "M5": self.mt5.TIMEFRAME_M5, "M15": self.mt5.TIMEFRAME_M15, "H1": self.mt5.TIMEFRAME_H1}.get(tf, self.mt5.TIMEFRAME_M15)
         rows = self.mt5.copy_rates_from_pos(sym, tfc, 0, count)
         if rows is None:
             raise RuntimeError(f"No price history for {sym}: {self.mt5.last_error()}")
@@ -266,7 +266,7 @@ class Mock:
         return name
 
     def rates(self, name, count, tf="M15"):
-        s = self.resolve(name); sec = {"M1": 60, "M5": 300}.get(tf, 900)
+        s = self.resolve(name); sec = {"M1": 60, "M5": 300, "H1": 3600}.get(tf, 900)
         if (s, sec) not in self.series: self._gen(s, sec)
         p = self._step(s); self._check_stops()
         return s, self.series[(s, sec)][-count:], {"bid": p, "ask": p + self._spread(s)}
