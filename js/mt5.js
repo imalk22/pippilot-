@@ -29,6 +29,8 @@ const MT5 = {
       return true;
     } catch (e) {
       this.connected = false;
+      // was connected before (e.g. page reloaded while the bridge was off): keep retrying every 3 s
+      if (this.cfg.auto) { clearInterval(this.timer); this.timer = setInterval(() => this.refresh(), 3000); }
       if (!silent) toast(e.message.includes('fetch') ? 'Bridge not running — start bridge/start_bridge.bat first' : e.message, 'warn', 'red');
       return false;
     } finally { this.render(); App.updateBadges(); }
@@ -45,6 +47,10 @@ const MT5 = {
     try {
       const [s, p] = await Promise.all([this.call('/status'), this.call('/positions')]);
       this.st = s; this.positions = p.positions;
+      if (!this.connected && this.cfg.auto) { // the bridge came back (e.g. its window was restarted): resume by itself
+        this.connected = true; toast('Reconnected to the MT5 bridge — bot is trading again', 'check', 'green');
+        App.updateBadges(); this.startPrices().catch(() => {});
+      }
       // tickets the broker already closed (SL/TP hit on the server, or closed in the MT5 app)
       const open = new Set(this.positions.map(x => x.ticket));
       const gone = Object.entries(this.cfg.map).filter(([, t]) => !open.has(t));
