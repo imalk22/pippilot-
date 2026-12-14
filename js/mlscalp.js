@@ -91,11 +91,13 @@ if (typeof module !== 'undefined') module.exports = MLLib;
 if (typeof window !== 'undefined') {
   const MLScalp = {
     model: null, lastBar: null, last: null, busy: false,
-    get cfg() { return (Store.data.forex.mlscalp ??= { on: false, risk: 0.25 }); },
+    get cfg() { const c = (Store.data.forex.mlscalp ??= { on: false, risk: 0.25 }); c.freq ??= '0.93'; return c; },
+    /** score needed to trade: lower = more trades per hour (and, in testing, worse results) */
+    thr(model) { return model.levels?.[this.cfg.freq] ?? model.thr; },
 
     async load() {
       if (this.model) return this.model;
-      const r = await fetch('js/mlscalp-model.json?v=20261211f');
+      const r = await fetch('js/mlscalp-model.json?v=20261214a');
       this.model = await r.json(); return this.model;
     },
     mine() { return Store.data.forex.ideal.positions.filter(p => p.ml); },
@@ -125,11 +127,11 @@ if (typeof window !== 'undefined') {
         const i = cs.length - 1, f = MLLib.features(cs, h1.candles, m15.candles);
         const pBuy = MLLib.predict(model, f(i, 1)), pSell = MLLib.predict(model, f(i, -1));
         const lm = MLLib.localMin(bar.t), inSess = lm >= 540 && lm < 990;
-        this.last = { t: bar.t, pBuy, pSell, thr: model.thr, inSess };
+        this.last = { t: bar.t, pBuy, pSell, thr: this.thr(model), inSess };
         const el = $('#ml-last'); if (el) el.innerHTML = this.lastHTML();
         if (!inSess || this.mine().length || this.guard()) return;
         const best = Math.max(pBuy, pSell);
-        if (best < model.thr) return;
+        if (best < this.thr(model)) return;
         this.open(pBuy >= pSell ? 'buy' : 'sell', MLLib.atr(cs)[i], best, model);
       } catch (e) { console.error('MLScalp', e); }
       finally { this.busy = false; }
@@ -140,7 +142,7 @@ if (typeof window !== 'undefined') {
       try {
         // tradePlan puts the stop at 1.5 × the value passed → passing ATR gives a 1.5 × ATR stop, as in training
         const pos = Bot.open('forex', 'XAUUSD', side, atr * model.slm / 1.5, { auto: true, strategy: 'ML Scalp 9–17', confidence: Math.round(p * 100), grade: 'ML',
-          checks: [{ label: 'Model score', pass: true, value: `${(p * 100).toFixed(1)}% (needs ${(model.thr * 100).toFixed(1)}%)` }, { label: 'Exit', pass: true, value: `stop 1.5×ATR / ${model.rr}R / ${model.max_min} min / 17:00` }] });
+          checks: [{ label: 'Model score', pass: true, value: `${(p * 100).toFixed(1)}% (needs ${(this.thr(model) * 100).toFixed(1)}%)` }, { label: 'Exit', pass: true, value: `stop 1.5×ATR / ${model.rr}R / ${model.max_min} min / 17:00` }] });
         for (const acc of [Store.data.forex.ideal, Store.data.forex.real]) { const q = acc.positions.find(x => x.id === pos.id); if (q) q.ml = true; }
         Store.save();
       } finally { st.rr = keep.rr; st.riskPct = keep.risk; }
@@ -195,16 +197,22 @@ if (typeof window !== 'undefined') {
         <div class="tiny mt12" id="ml-last">${this.lastHTML()}</div>
         <div class="grid g4 mt16">
           <div class="field"><label>ML Scalp</label>${seg('ml-on', [[1, 'On'], [0, 'Off']], c.on ? 1 : 0)}</div>
+          <div class="field"><label>Trades per hour</label>${seg('ml-freq', [['0.93', '~2 (best)'], ['0.9', '~3'], ['0.85', '~4']], c.freq)}</div>
           <div class="field"><label>Risk per trade</label>${seg('ml-risk', [[0.25, '0.25%'], [0.5, '0.5%']], c.risk)}</div>
-          <div class="field"><label>Daily stop</label><div class="tag" style="margin-top:6px">−2% or 4 losses in a row</div></div>
           <div class="field"><label>Account</label><div class="tag ${MT5.st?.account?.is_demo === false ? 'red' : ''}" style="margin-top:6px">${MT5.connected ? (MT5.st?.account?.is_demo ? 'Demo ✓' : 'REAL — blocked') : 'connect MT5'}</div></div>
         </div>
+        <div class="scroll-x mt12"><table class="table"><tr><th>Trades per hour</th><th>Win rate</th><th>Result on 6 unseen weeks</th><th>Weeks in profit</th></tr>
+          <tr class="${c.freq === '0.93' ? 'on' : ''}"><td><b>~2</b> (best)</td><td>41%</td><td class="up">+5.2R · about break-even</td><td>3 of 6</td></tr>
+          <tr class="${c.freq === '0.9' ? 'on' : ''}"><td><b>~3</b></td><td>40%</td><td class="down">−8.2R</td><td>3 of 6</td></tr>
+          <tr class="${c.freq === '0.85' ? 'on' : ''}"><td><b>~4</b></td><td>40%</td><td class="down">−18.5R</td><td>3 of 6</td></tr></table></div>
+        <div class="tiny mt8">More trades per hour = the model takes weaker setups, and the spread eats more. R = one trade's risk. Daily stop: −2% or 4 losses in a row.</div>
         <div class="tiny mt12"><b>Honest test result:</b> on 6 weeks the model had never seen it made ~17 trades/day with 41% wins — 3 weeks up, 3 weeks down, about break-even overall. Plain scalping without the model lost far more. Run it on demo for 2–3 weeks; keep it only if your MT5 history shows a profit. Turning it on switches Gold Pro, Scalping and Quick exits off.</div></div>`;
     },
     wire(el) {
       const on = (id, fn) => $$(`#${id} button`, el).forEach(b => (b.onclick = () => { fn(b.dataset.v); this.apply(); }));
       on('ml-on', v => { this.cfg.on = v === '1'; });
       on('ml-risk', v => { this.cfg.risk = +v; });
+      on('ml-freq', v => { this.cfg.freq = v; });
     },
   };
   window.MLScalp = MLScalp;
